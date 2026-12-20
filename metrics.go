@@ -114,7 +114,7 @@ func (m *resolverMetrics) observeClient(network string, qtype uint16, rcode int,
 
 func metricNetwork(network string) string {
 	switch network {
-	case udpNet, tcpNet, "tcp-tls":
+	case udpNet, tcpNet, "tcp-tls", dohNet:
 		return network
 	default:
 		return "other"

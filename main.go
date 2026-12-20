@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -40,6 +41,7 @@ func main() {
 	clientCaFile := flag.String("clientCa", "", "CA certificate used to verify mTLS clients; empty disables mTLS")
 
 	host := flag.String("bind", "127.0.0.1:5356", "DNS server bind address")
+	tlsBind := flag.String("tls-bind", "", "Shared TLS listener for DoT, DoH ("+dohPath+") and, when -policy-bind is the same address, the policy API, e.g. :443; empty disables it")
 	rootServer := flag.String("root-server", "", "IPv4 address of a custom root server; empty uses the public DNS roots")
 	adminUser := flag.String("admin-user", "admin", "Admin dashboard username")
 	adminPassword := flag.String("admin-password", "", "Admin dashboard password; empty disables the dashboard")
@@ -57,6 +59,28 @@ func main() {
 		}
 		safeBelt = rootHints
 		slog.Info("Using custom DNS root", "server", *rootServer)
+	}
+
+	// dnsTLSConfig is nil when the certificate can't be loaded; DoT is then
+	// disabled, as before.
+	var dnsTLSConfig *tls.Config
+	var clientCAs *x509.CertPool
+	mtls := *clientCaFile != ""
+	cert, certErr := tls.LoadX509KeyPair(*certFile, *privKeyFile)
+	if certErr == nil {
+		dnsTLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		if mtls {
+			pool, err := loadCertPool(*clientCaFile)
+			if err != nil {
+				log.Fatal(err)
+			}
+			clientCAs = pool
+			dnsTLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
+			dnsTLSConfig.ClientCAs = clientCAs
+		}
 	}
 
 	udpServer := dns.Server{Addr: *host, Net: "udp"}
@@ -79,7 +103,11 @@ func main() {
 		resolver.Metrics = newResolverMetrics(metricsRegistry, resolver.Cache)
 	}
 	dns.HandleFunc(".", resolver.handleAll)
-	var wg chan struct{}
+
+	// stopped receives the name of a DNS or metrics listener that exits; the
+	// process then exits so a supervisor can restart it. Buffered so that
+	// senders never block.
+	stopped := make(chan string, 8)
 
 	if *adminPassword == "" {
 		slog.Info("Admin dashboard disabled; set -admin-password to enable it")
@@ -97,9 +125,10 @@ func main() {
 		slog.Info("Started admin dashboard", "host", *adminHost, "user", *adminUser)
 	}
 
+	policyOnTLSMux := *policyToken != "" && *tlsBind != "" && *policyHost == *tlsBind
 	if *policyToken == "" {
 		slog.Info("Policy API disabled; set -policy-token to enable it")
-	} else {
+	} else if !policyOnTLSMux {
 		policyServer := newPolicyServer(*policyHost, policy, *policyToken)
 
 		if strings.HasSuffix(*policyHost, ":443") {
@@ -119,45 +148,71 @@ func main() {
 	}
 
 	go func() {
-		err := udpServer.ListenAndServe()
-
-		if err != nil {
-			slog.Error(err.Error())
+		if err := udpServer.ListenAndServe(); err != nil {
+			slog.Error("UDP server failed", "err", err)
 		}
-		wg <- struct{}{}
+		stopped <- "udp"
 	}()
 	slog.Info("Started udp servers at: ", "host", *host)
 
-	tcpTlsServer := dns.Server{Addr: *host, Net: "tcp-tls"}
-
-	cert, err := tls.LoadX509KeyPair(*certFile, *privKeyFile)
-
-	if err == nil {
-		tcpTlsServer.TLSConfig = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-		}
-		if *clientCaFile != "" {
-			clientCAs, err := loadCertPool(*clientCaFile)
-			if err != nil {
-				log.Fatal(err)
+	if dnsTLSConfig != nil {
+		tcpTlsServer := dns.Server{Addr: *host, Net: "tcp-tls", TLSConfig: dnsTLSConfig}
+		go func() {
+			if err := tcpTlsServer.ListenAndServe(); err != nil {
+				slog.Error("DoT server failed", "err", err)
 			}
-			tcpTlsServer.TLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
-			tcpTlsServer.TLSConfig.ClientCAs = clientCAs
+			stopped <- "tcp-tls"
+		}()
+		slog.Info("Started tcp tls servers at: ", "host", *host, "mtls", mtls)
+	} else {
+		slog.Info("Couldn't start tcp tls server: ", "err", certErr)
+	}
+
+	if *tlsBind != "" {
+		if dnsTLSConfig == nil {
+			log.Fatalf("-tls-bind %s needs a TLS certificate: %v", *tlsBind, certErr)
 		}
+		ln, err := net.Listen("tcp", *tlsBind)
+		if err != nil {
+			log.Fatalf("Couldn't listen on -tls-bind %s: %v", *tlsBind, err)
+		}
+
+		// HTTP clients of the policy API don't present client certificates,
+		// so the shared listener only verifies them when given; the mux and
+		// the DoH handler enforce them for DNS traffic.
+		muxTLSConfig := dnsTLSConfig.Clone()
+		if mtls {
+			muxTLSConfig.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+		mux := newTLSMux(ln, muxTLSConfig, mtls)
+
+		httpMux := http.NewServeMux()
+		httpMux.Handle(dohPath, &dohHandler{dns: dns.HandlerFunc(resolver.handleAll), requireClientCert: mtls})
+		if policyOnTLSMux {
+			httpMux.Handle("/", newPolicyHandler(policy, *policyToken))
+		}
+		httpServer := newTLSMuxHTTPServer(httpMux)
+		dotServer := dns.Server{Net: "tcp-tls", Listener: mux.DoT}
 
 		go func() {
-			err := tcpTlsServer.ListenAndServe()
-
-			if err != nil {
-				slog.Error(err.Error())
+			if err := mux.Serve(); err != nil {
+				slog.Error("TLS mux failed", "err", err)
 			}
-
-			wg <- struct{}{}
+			stopped <- "tls-mux"
 		}()
-		slog.Info("Started tcp tls servers at: ", "host", *host, "mtls", *clientCaFile != "")
-	} else {
-		slog.Info("Couldn't start tcp tls server: ", "err", err)
+		go func() {
+			if err := dotServer.ActivateAndServe(); err != nil {
+				slog.Error("Shared DoT server failed", "err", err)
+			}
+			stopped <- "tls-mux dot"
+		}()
+		go func() {
+			if err := httpServer.Serve(mux.HTTP); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("Shared HTTPS server failed", "err", err)
+			}
+			stopped <- "tls-mux https"
+		}()
+		slog.Info("Started shared TLS listener", "host", *tlsBind, "dot", true, "doh", dohPath, "policy", policyOnTLSMux, "mtls", mtls)
 	}
 
 	if len(*metricsBind) != 0 {
@@ -170,17 +225,15 @@ func main() {
 		}
 
 		go func() {
-
 			slog.Info("Started prometheus client at ", "addr", metricsServer.Addr)
-			err := metricsServer.ListenAndServe()
-
-			if err != nil {
-				slog.Error(err.Error())
+			if err := metricsServer.ListenAndServe(); err != nil {
+				slog.Error("Metrics server failed", "err", err)
 			}
-
-			wg <- struct{}{}
+			stopped <- "metrics"
 		}()
 	}
 
-	<-wg
+	name := <-stopped
+	slog.Error("Listener stopped, exiting", "listener", name)
+	os.Exit(1)
 }
