@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"strconv"
 	"sync"
@@ -989,13 +990,16 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 	msg.RecursionAvailable = true
 	qtype := uint16(0)
 	source := "invalid"
+	allowed := false
+	var allowedUntil time.Time
 
 	if len(m.Question) != 1 {
 		msg.Rcode = dns.RcodeFormatError
 	} else {
 		q := m.Question[0]
 		qtype = q.Qtype
-		if !r.isDomainAllowed(q.Name) {
+		allowed, allowedUntil = r.checkDomain(q.Name, started)
+		if !allowed {
 			source = "policy"
 			msg.Rcode = dns.RcodeNameError
 			msg.Ns = append(msg.Ns, &dns.SOA{
@@ -1052,6 +1056,15 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 		}
 	}
 
+	// A domain that is only temporarily allowed must not outlive its
+	// allowance in client caches.
+	if allowed && !allowedUntil.IsZero() {
+		maxTTL := uint32(math.Ceil(allowedUntil.Sub(time.Now()).Seconds()))
+		msg.Answer = capTTL(msg.Answer, maxTTL)
+		msg.Ns = capTTL(msg.Ns, maxTTL)
+		msg.Extra = capTTL(msg.Extra, maxTTL)
+	}
+
 	size := uint16(dns.MinMsgSize)
 	if opt := m.IsEdns0(); opt != nil {
 		size = max(size, opt.UDPSize())
@@ -1069,6 +1082,26 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 	}
 }
 
-func (r *Resolver) isDomainAllowed(domain string) bool {
-	return r.DomainPolicy == nil || r.DomainPolicy.IsAllowed(domain)
+func (r *Resolver) checkDomain(domain string, now time.Time) (bool, time.Time) {
+	if r.DomainPolicy == nil {
+		return true, time.Time{}
+	}
+	return r.DomainPolicy.Check(domain, now)
+}
+
+// capTTL returns rrs with every TTL above maxTTL lowered to it. Records are
+// copied, never modified, because they may be shared with the cache.
+func capTTL(rrs []dns.RR, maxTTL uint32) []dns.RR {
+	if len(rrs) == 0 {
+		return rrs
+	}
+	capped := make([]dns.RR, len(rrs))
+	for i, rr := range rrs {
+		if rr.Header().Rrtype != dns.TypeOPT && rr.Header().Ttl > maxTTL {
+			rr = dns.Copy(rr)
+			rr.Header().Ttl = maxTTL
+		}
+		capped[i] = rr
+	}
+	return capped
 }

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.deepdive.app.data.BlockedDomain
+import com.deepdive.app.data.DailyAllow
 import com.deepdive.app.data.PolicyApi
 import com.deepdive.app.data.PolicyDocument
 import com.deepdive.app.data.ServerConfig
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.ZoneId
 
 data class DeepDiveUiState(
     val initializing: Boolean = true,
@@ -39,6 +41,7 @@ class DeepDiveViewModel(
     private val settings: ServerSettings,
     private val policyApi: PolicyApi,
     private val currentTimeMillis: () -> Long = System::currentTimeMillis,
+    private val timeZoneId: () -> String = { ZoneId.systemDefault().id },
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(DeepDiveUiState())
     val state: StateFlow<DeepDiveUiState> = mutableState.asStateFlow()
@@ -146,6 +149,46 @@ class DeepDiveViewModel(
             if (it.domain == domain) it.copy(blockSince = blockSince) else it
         }
         replacePolicies(domains, onAccepted)
+    }
+
+    /**
+     * Lets [domain] through every day from [startMinute] (minutes after local
+     * midnight) for [durationMinutes], in this device's time zone.
+     */
+    fun allowDaily(domain: String, startMinute: Int, durationMinutes: Int, onAccepted: () -> Unit) {
+        if (!mutableState.value.canModifyPolicies) {
+            mutableState.update { it.copy(error = "Refresh policies before making changes") }
+            return
+        }
+        if (startMinute !in 0 until DailyAllow.MINUTES_PER_DAY) {
+            mutableState.update { it.copy(error = "Choose a valid start time") }
+            return
+        }
+        if (durationMinutes !in 1..DailyAllow.MAX_DURATION_MINUTES) {
+            mutableState.update { it.copy(error = "Choose a daily duration shorter than 24 hours") }
+            return
+        }
+        if (mutableState.value.blockedDomains.none { it.domain == domain }) {
+            mutableState.update { it.copy(error = "$domain is not in the policy") }
+            return
+        }
+        val allow = DailyAllow(startMinute, durationMinutes, timeZoneId())
+        val domains = mutableState.value.blockedDomains.map {
+            if (it.domain == domain) it.copy(dailyAllow = allow) else it
+        }
+        replacePolicies(domains, onAccepted)
+    }
+
+    /** Removes the daily window of [domain]. Tightening a block needs no challenge. */
+    fun removeDailyAllow(domain: String) {
+        if (!mutableState.value.canModifyPolicies) {
+            mutableState.update { it.copy(error = "Refresh policies before making changes") }
+            return
+        }
+        val domains = mutableState.value.blockedDomains.map {
+            if (it.domain == domain) it.copy(dailyAllow = null) else it
+        }
+        replacePolicies(domains)
     }
 
     fun editServer() {

@@ -2,6 +2,7 @@ package com.deepdive.app.ui
 
 import com.deepdive.app.data.PolicyApi
 import com.deepdive.app.data.BlockedDomain
+import com.deepdive.app.data.DailyAllow
 import com.deepdive.app.data.PolicyDocument
 import com.deepdive.app.data.ServerConfig
 import com.deepdive.app.data.ServerSettings
@@ -66,6 +67,58 @@ class DeepDiveViewModelTest {
             api.lastReplacement,
         )
         assertEquals(3, viewModel.state.value.revision)
+    }
+
+    @Test
+    fun allowingDailySendsWindowInDeviceTimeZone() = runTest(dispatcher) {
+        val config = ServerConfig("https://resolver.example.com", "secret")
+        val api = FakePolicyApi(
+            PolicyDocument(2, listOf(BlockedDomain("ads.example"), BlockedDomain("cinejoy.pk"))),
+        )
+        val viewModel = DeepDiveViewModel(FakeSettings(config), api, timeZoneId = { "Asia/Karachi" })
+        advanceUntilIdle()
+
+        var accepted = false
+        viewModel.allowDaily("cinejoy.pk", 22 * 60, 120) { accepted = true }
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                BlockedDomain("ads.example"),
+                BlockedDomain("cinejoy.pk", dailyAllow = DailyAllow(22 * 60, 120, "Asia/Karachi")),
+            ),
+            api.lastReplacement,
+        )
+        assertEquals(true, accepted)
+    }
+
+    @Test
+    fun removingDailyAllowKeepsDomainBlocked() = runTest(dispatcher) {
+        val config = ServerConfig("https://resolver.example.com", "secret")
+        val api = FakePolicyApi(
+            PolicyDocument(2, listOf(BlockedDomain("cinejoy.pk", dailyAllow = DailyAllow(22 * 60, 120, "UTC")))),
+        )
+        val viewModel = DeepDiveViewModel(FakeSettings(config), api)
+        advanceUntilIdle()
+
+        viewModel.removeDailyAllow("cinejoy.pk")
+        advanceUntilIdle()
+
+        assertEquals(listOf(BlockedDomain("cinejoy.pk")), api.lastReplacement)
+    }
+
+    @Test
+    fun dailyAllowRejectsFullDay() = runTest(dispatcher) {
+        val config = ServerConfig("https://resolver.example.com", "secret")
+        val api = FakePolicyApi(PolicyDocument(2, listOf(BlockedDomain("cinejoy.pk"))))
+        val viewModel = DeepDiveViewModel(FakeSettings(config), api)
+        advanceUntilIdle()
+
+        viewModel.allowDaily("cinejoy.pk", 22 * 60, 24 * 60) {}
+        advanceUntilIdle()
+
+        assertNull(api.lastReplacement)
+        assertEquals("Choose a daily duration shorter than 24 hours", viewModel.state.value.error)
     }
 
     @Test

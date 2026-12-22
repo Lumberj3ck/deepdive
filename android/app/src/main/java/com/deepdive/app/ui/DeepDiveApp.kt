@@ -1,6 +1,7 @@
 package com.deepdive.app.ui
 
 import android.os.SystemClock
+import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +45,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -59,7 +68,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.deepdive.app.BuildConfig
 import com.deepdive.app.data.BlockedDomain
+import com.deepdive.app.data.DailyAllow
+import com.deepdive.app.data.formatClockTime
+import com.deepdive.app.data.isActiveAt
 import kotlinx.coroutines.delay
+import java.time.ZoneId
 import kotlin.random.Random
 
 @Composable
@@ -80,6 +93,8 @@ fun DeepDiveApp(state: DeepDiveUiState, viewModel: DeepDiveViewModel) {
                 onAdd = viewModel::addDomain,
                 onRemove = viewModel::removeDomain,
                 onTemporaryUnblock = viewModel::temporarilyUnblock,
+                onAllowDaily = viewModel::allowDaily,
+                onRemoveDailyAllow = viewModel::removeDailyAllow,
                 onRefresh = viewModel::refresh,
                 onEditServer = viewModel::editServer,
                 onDismissError = viewModel::clearError,
@@ -222,6 +237,8 @@ private fun PolicyScreen(
     onAdd: (String, () -> Unit) -> Unit,
     onRemove: (String, () -> Unit) -> Unit,
     onTemporaryUnblock: (String, Int, () -> Unit) -> Unit,
+    onAllowDaily: (String, Int, Int, () -> Unit) -> Unit,
+    onRemoveDailyAllow: (String) -> Unit,
     onRefresh: () -> Unit,
     onEditServer: () -> Unit,
     onDismissError: () -> Unit,
@@ -231,22 +248,21 @@ private fun PolicyScreen(
     var taskAssignments by rememberSaveable { mutableStateOf(emptyMap<String, Int>()) }
 
     removalRequest?.let { request ->
+        val finish = {
+            removalRequest = null
+            taskAssignments = taskAssignments - request.domain
+        }
         RemovalChallenge(
             domain = request.domain,
             task = request.task,
             onCancel = { removalRequest = null },
-            onPermanentUnblock = {
-                onRemove(request.domain) {
-                    removalRequest = null
-                    taskAssignments = taskAssignments - request.domain
-                }
-            },
-            onTemporaryUnblock = { minutes ->
-                onTemporaryUnblock(request.domain, minutes) {
-                    removalRequest = null
-                    taskAssignments = taskAssignments - request.domain
-                }
-            },
+            actions = UnblockActions(
+                permanent = { onRemove(request.domain, finish) },
+                temporary = { minutes -> onTemporaryUnblock(request.domain, minutes, finish) },
+                daily = { startMinute, durationMinutes ->
+                    onAllowDaily(request.domain, startMinute, durationMinutes, finish)
+                },
+            ),
         )
         return
     }
@@ -361,6 +377,7 @@ private fun PolicyScreen(
                     DomainRow(
                         blockedDomain = blockedDomain,
                         enabled = state.canModifyPolicies,
+                        onRemoveDailyAllow = { onRemoveDailyAllow(blockedDomain.domain) },
                         onUnblock = {
                             val domain = blockedDomain.domain
                             val taskIndex = taskAssignments[domain] ?: Random.nextInt(RemovalTask.entries.size)
@@ -436,8 +453,7 @@ private fun RemovalChallenge(
     domain: String,
     task: RemovalTask,
     onCancel: () -> Unit,
-    onPermanentUnblock: () -> Unit,
-    onTemporaryUnblock: (Int) -> Unit,
+    actions: UnblockActions,
 ) {
     var challengeSkipped by rememberSaveable(domain, task) { mutableStateOf(false) }
     Box(
@@ -471,14 +487,14 @@ private fun RemovalChallenge(
             Spacer(Modifier.height(16.dp))
 
             if (challengeSkipped) {
-                UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+                UnblockOptions(domain, actions)
             } else {
                 when (task) {
-                    RemovalTask.Review -> PolicyReviewTask(domain, onPermanentUnblock, onTemporaryUnblock)
-                    RemovalTask.Transcription -> TranscriptionTask(domain, onPermanentUnblock, onTemporaryUnblock)
-                    RemovalTask.DomainEntries -> DomainEntryTask(domain, onPermanentUnblock, onTemporaryUnblock)
-                    RemovalTask.ReverseConfirmation -> ReverseConfirmationTask(domain, onPermanentUnblock, onTemporaryUnblock)
-                    RemovalTask.Filing -> FilingTask(domain, onPermanentUnblock, onTemporaryUnblock)
+                    RemovalTask.Review -> PolicyReviewTask(domain, actions)
+                    RemovalTask.Transcription -> TranscriptionTask(domain, actions)
+                    RemovalTask.DomainEntries -> DomainEntryTask(domain, actions)
+                    RemovalTask.ReverseConfirmation -> ReverseConfirmationTask(domain, actions)
+                    RemovalTask.Filing -> FilingTask(domain, actions)
                 }
             }
 
@@ -504,7 +520,7 @@ private fun RemovalChallenge(
 }
 
 @Composable
-private fun PolicyReviewTask(domain: String, onPermanentUnblock: () -> Unit, onTemporaryUnblock: (Int) -> Unit) {
+private fun PolicyReviewTask(domain: String, actions: UnblockActions) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var pageIndex by remember { mutableStateOf(0) }
     var readingSecondsRemaining by remember { mutableStateOf(REVIEW_PAGE_SECONDS) }
@@ -512,7 +528,7 @@ private fun PolicyReviewTask(domain: String, onPermanentUnblock: () -> Unit, onT
     var timerAttempt by remember { mutableStateOf(0) }
 
     if (pageIndex == balancedReviewPages.size) {
-        UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+        UnblockOptions(domain, actions)
         return
     }
 
@@ -569,12 +585,12 @@ private fun PolicyReviewTask(domain: String, onPermanentUnblock: () -> Unit, onT
 }
 
 @Composable
-private fun TranscriptionTask(domain: String, onPermanentUnblock: () -> Unit, onTemporaryUnblock: (Int) -> Unit) {
+private fun TranscriptionTask(domain: String, actions: UnblockActions) {
     var excerptIndex by remember { mutableStateOf(0) }
     var transcription by remember { mutableStateOf("") }
 
     if (excerptIndex == removalTranscriptions.size) {
-        UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+        UnblockOptions(domain, actions)
         return
     }
 
@@ -612,13 +628,13 @@ private fun TranscriptionTask(domain: String, onPermanentUnblock: () -> Unit, on
 }
 
 @Composable
-private fun DomainEntryTask(domain: String, onPermanentUnblock: () -> Unit, onTemporaryUnblock: (Int) -> Unit) {
+private fun DomainEntryTask(domain: String, actions: UnblockActions) {
     val entriesRequired = remember(domain) { entriesForDomain(domain) }
     var entriesRecorded by remember { mutableStateOf(0) }
     var entry by remember { mutableStateOf("") }
 
     if (entriesRecorded == entriesRequired) {
-        UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+        UnblockOptions(domain, actions)
         return
     }
 
@@ -659,14 +675,14 @@ private fun DomainEntryTask(domain: String, onPermanentUnblock: () -> Unit, onTe
 }
 
 @Composable
-private fun ReverseConfirmationTask(domain: String, onPermanentUnblock: () -> Unit, onTemporaryUnblock: (Int) -> Unit) {
+private fun ReverseConfirmationTask(domain: String, actions: UnblockActions) {
     val entriesRequired = remember(domain) { entriesForDomain(domain) }
     var entriesRecorded by remember { mutableStateOf(0) }
     var entry by remember { mutableStateOf("") }
     val reversedDomain = domain.reversed()
 
     if (entriesRecorded == entriesRequired) {
-        UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+        UnblockOptions(domain, actions)
         return
     }
 
@@ -711,7 +727,7 @@ private fun ReverseConfirmationTask(domain: String, onPermanentUnblock: () -> Un
 }
 
 @Composable
-private fun FilingTask(domain: String, onPermanentUnblock: () -> Unit, onTemporaryUnblock: (Int) -> Unit) {
+private fun FilingTask(domain: String, actions: UnblockActions) {
     val filingRecords = remember(domain) {
         mutableStateListOf<String>().apply {
             addAll(removalFilingRecords.take(20).shuffled(Random(domain.hashCode())))
@@ -742,39 +758,117 @@ private fun FilingTask(domain: String, onPermanentUnblock: () -> Unit, onTempora
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
     }
-    if (filingRecords.isEmpty()) UnblockOptions(domain, onPermanentUnblock, onTemporaryUnblock)
+    if (filingRecords.isEmpty()) UnblockOptions(domain, actions)
 }
+
+/** What the user may do once a removal challenge is complete. */
+private class UnblockActions(
+    val permanent: () -> Unit,
+    val temporary: (minutes: Int) -> Unit,
+    val daily: (startMinute: Int, durationMinutes: Int) -> Unit,
+)
 
 @Composable
 private fun UnblockOptions(
     domain: String,
-    onPermanentUnblock: () -> Unit,
-    onTemporaryUnblock: (Int) -> Unit,
+    actions: UnblockActions,
 ) {
+    var choosingDailyWindow by rememberSaveable(domain) { mutableStateOf(false) }
     Spacer(Modifier.height(20.dp))
     Text("Challenge complete", style = MaterialTheme.typography.titleLarge)
     Spacer(Modifier.height(8.dp))
+    if (choosingDailyWindow) {
+        DailyAllowPicker(
+            domain = domain,
+            onConfirm = actions.daily,
+            onBack = { choosingDailyWindow = false },
+        )
+        return
+    }
     Text(
         "Choose how long $domain should remain unblocked.",
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Spacer(Modifier.height(16.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = { onTemporaryUnblock(2) }, modifier = Modifier.weight(1f)) {
+        Button(onClick = { actions.temporary(2) }, modifier = Modifier.weight(1f)) {
             Text("2 minutes")
         }
-        Button(onClick = { onTemporaryUnblock(3) }, modifier = Modifier.weight(1f)) {
+        Button(onClick = { actions.temporary(3) }, modifier = Modifier.weight(1f)) {
             Text("3 minutes")
         }
     }
     Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        onClick = { choosingDailyWindow = true },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("Allow every day at a set time")
+    }
+    Spacer(Modifier.height(8.dp))
     TextButton(
-        onClick = onPermanentUnblock,
+        onClick = actions.permanent,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text("Unblock permanently", color = MaterialTheme.colorScheme.error)
     }
 }
+
+private val dailyAllowDurations = listOf(60, 120, 180)
+private const val DEFAULT_DAILY_ALLOW_START_HOUR = 22
+private const val DEFAULT_DAILY_ALLOW_MINUTES = 120
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DailyAllowPicker(
+    domain: String,
+    onConfirm: (startMinute: Int, durationMinutes: Int) -> Unit,
+    onBack: () -> Unit,
+) {
+    val timeState = rememberTimePickerState(
+        initialHour = DEFAULT_DAILY_ALLOW_START_HOUR,
+        initialMinute = 0,
+        is24Hour = DateFormat.is24HourFormat(LocalContext.current),
+    )
+    var durationMinutes by rememberSaveable { mutableIntStateOf(DEFAULT_DAILY_ALLOW_MINUTES) }
+    val startMinute = timeState.hour * 60 + timeState.minute
+    val endMinute = (startMinute + durationMinutes) % DailyAllow.MINUTES_PER_DAY
+
+    Text(
+        "Allow $domain every day from the time you pick. The time uses this phone's time zone (${ZoneId.systemDefault().id}).",
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(16.dp))
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        TimePicker(state = timeState)
+    }
+    Spacer(Modifier.height(8.dp))
+    Text("FOR", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        dailyAllowDurations.forEach { minutes ->
+            FilterChip(
+                selected = durationMinutes == minutes,
+                onClick = { durationMinutes = minutes },
+                label = { Text(formatDuration(minutes)) },
+            )
+        }
+    }
+    Spacer(Modifier.height(16.dp))
+    Button(
+        onClick = { onConfirm(startMinute, durationMinutes) },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("Allow daily ${formatClockTime(startMinute)}\u2013${formatClockTime(endMinute)}")
+    }
+    Spacer(Modifier.height(8.dp))
+    TextButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) {
+        Text("Back")
+    }
+}
+
+private fun formatDuration(minutes: Int): String =
+    if (minutes % 60 == 0) "${minutes / 60} h" else "${minutes / 60} h ${minutes % 60} min"
 
 private fun entriesForDomain(domain: String): Int =
     (160 + domain.length - 1).div(domain.length).coerceIn(8, 20)
@@ -892,8 +986,18 @@ private fun StatusBadge(revision: Long, synced: Boolean) {
 private fun DomainRow(
     blockedDomain: BlockedDomain,
     enabled: Boolean,
+    onRemoveDailyAllow: () -> Unit,
     onUnblock: () -> Unit,
 ) {
+    val dailyAllow = blockedDomain.dailyAllow
+    var nowMillis by remember(dailyAllow) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(dailyAllow) {
+        while (dailyAllow != null) {
+            delay(15_000)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+    val dailyAllowActive = dailyAllow?.isActiveAt(nowMillis) == true
     var currentEpochSeconds by remember(blockedDomain.blockSince) {
         mutableStateOf(System.currentTimeMillis() / 1_000)
     }
@@ -934,6 +1038,12 @@ private fun DomainRow(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
+            } else if (dailyAllow != null && dailyAllowActive) {
+                Text(
+                    "Allowed now, blocks again at ${formatClockTime(dailyAllow.endMinute)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             } else {
                 Text(
                     "Blocked",
@@ -941,9 +1051,24 @@ private fun DomainRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (dailyAllow != null) {
+                Text(
+                    dailyAllowLabel(dailyAllow),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (dailyAllow != null) {
+            TextButton(onClick = onRemoveDailyAllow, enabled = enabled) { Text("End daily") }
         }
         TextButton(onClick = onUnblock, enabled = enabled) { Text("Unblock") }
     }
+}
+
+private fun dailyAllowLabel(allow: DailyAllow): String {
+    val window = "Daily ${formatClockTime(allow.startMinute)}\u2013${formatClockTime(allow.endMinute)}"
+    return if (allow.timeZone == ZoneId.systemDefault().id) window else "$window (${allow.timeZone})"
 }
 
 private fun formatRemainingTime(seconds: Long): String {
