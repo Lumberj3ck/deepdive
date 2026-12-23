@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -218,45 +220,111 @@ func TestCapTTLCopiesRecords(t *testing.T) {
 	}
 }
 
-func TestResolverCapsTTLToEndOfDailyWindow(t *testing.T) {
-	now := time.Now().UTC()
-	start := now.Add(-30 * time.Minute).Truncate(time.Minute)
-	windowEnd := start.Add(time.Hour)
-
-	policy := newTestDomainPolicy(t)
-	if _, err := policy.Replace([]BlockedDomain{{
-		Domain:     "cinejoy.pk",
-		DailyAllow: &DailyAllow{Start: start.Format("15:04"), DurationMinutes: 60, TimeZone: "UTC"},
-	}}, 0); err != nil {
-		t.Fatal(err)
+func TestClientTTL(t *testing.T) {
+	now := time.Now()
+	for _, test := range []struct {
+		name  string
+		until time.Time
+		want  uint32
+	}{
+		{"not blocked", time.Time{}, maxClientTTL},
+		{"allowance ends much later", now.Add(time.Hour), maxClientTTL},
+		{"allowance ends soon", now.Add(9500 * time.Millisecond), 10},
+		{"allowance ends now", now, 0},
+		{"allowance already ended", now.Add(-2500 * time.Millisecond), 0},
+	} {
+		if got := clientTTL(test.until, now); got != test.want {
+			t.Errorf("%s: clientTTL = %d, want %d", test.name, got, test.want)
+		}
 	}
+}
 
+func TestResolverCapsClientTTL(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		blocked          []BlockedDomain
+		wantMin, wantMax uint32
+	}{
+		{"not blocked", []BlockedDomain{}, maxClientTTL, maxClientTTL},
+		{"temporary unblock", []BlockedDomain{{Domain: "cinejoy.pk", Block_since: time.Now().Unix() + 20}}, 10, 20},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy := newTestDomainPolicy(t)
+			if _, err := policy.Replace(test.blocked, 0); err != nil {
+				t.Fatal(err)
+			}
+			resolver := NewResolver()
+			resolver.DomainPolicy = policy
+
+			request := new(dns.Msg)
+			request.SetQuestion("cinejoy.pk.", dns.TypeA)
+			resolver.Cache.PushAnswerMsg(request.Question[0].String(), answerWithTTL(request, 3600))
+
+			writer := newRecordingUDPWriter()
+			resolver.handleAll(writer, request)
+			if writer.message == nil || writer.message.Rcode != dns.RcodeSuccess || len(writer.message.Answer) != 1 {
+				t.Fatalf("unexpected response: %v", writer.message)
+			}
+			if ttl := writer.message.Answer[0].Header().Ttl; ttl < test.wantMin || ttl > test.wantMax {
+				t.Fatalf("answer TTL = %d, want %d to %d", ttl, test.wantMin, test.wantMax)
+			}
+
+			cached, ok := resolver.Cache.GetAnswer(request)
+			if !ok || cached.Answer[0].Header().Ttl < 3500 {
+				t.Fatalf("server cache lost the original TTL: %v", cached)
+			}
+		})
+	}
+}
+
+func TestResolverRechecksPolicyAfterRecursion(t *testing.T) {
+	policy := newTestDomainPolicy(t)
 	resolver := NewResolver()
 	resolver.History = NewRequestHistory(10)
 	resolver.DomainPolicy = policy
 
 	request := new(dns.Msg)
 	request.SetQuestion("cinejoy.pk.", dns.TypeA)
-	cached := new(dns.Msg)
-	cached.SetReply(request)
-	cached.Answer = []dns.RR{&dns.A{
-		Hdr: dns.RR_Header{Name: "cinejoy.pk.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+	var block sync.Once
+	resolver.queryFn = func(context.Context, dns.Question, string) (*dns.Msg, error) {
+		// The domain gets blocked while its lookup is in progress.
+		block.Do(func() {
+			if _, err := policy.Replace([]BlockedDomain{{Domain: "cinejoy.pk"}}, 0); err != nil {
+				t.Error(err)
+			}
+		})
+		return answerWithTTL(request, 3600), nil
+	}
+
+	writer := newRecordingUDPWriter()
+	resolver.handleAll(writer, request)
+	if writer.message == nil || writer.message.Rcode != dns.RcodeNameError || len(writer.message.Answer) != 0 {
+		t.Fatalf("response = %v, want NXDOMAIN without answers", writer.message)
+	}
+	if len(writer.message.Ns) != 1 || writer.message.Ns[0].Header().Ttl != blockedResponseTTL {
+		t.Fatalf("authority = %v, want one SOA with TTL %d", writer.message.Ns, blockedResponseTTL)
+	}
+	for _, event := range resolver.History.Snapshot() {
+		if event.Direction == "client" && event.Result != "NXDOMAIN" {
+			t.Fatalf("recorded result = %s, want NXDOMAIN", event.Result)
+		}
+	}
+}
+
+func answerWithTTL(request *dns.Msg, ttl uint32) *dns.Msg {
+	msg := new(dns.Msg)
+	msg.SetReply(request)
+	msg.Authoritative = true
+	msg.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: request.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
 		A:   net.ParseIP("192.0.2.1"),
 	}}
-	resolver.Cache.PushAnswerMsg(request.Question[0].String(), cached)
+	return msg
+}
 
-	writer := &recordingDNSWriter{
+func newRecordingUDPWriter() *recordingDNSWriter {
+	return &recordingDNSWriter{
 		local:  &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 5356},
 		remote: &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345},
-	}
-	resolver.handleAll(writer, request)
-
-	if writer.message == nil || writer.message.Rcode != dns.RcodeSuccess || len(writer.message.Answer) != 1 {
-		t.Fatalf("unexpected response: %v", writer.message)
-	}
-	ttl := writer.message.Answer[0].Header().Ttl
-	maxTTL := uint32(windowEnd.Sub(now).Seconds()) + 1
-	if ttl > maxTTL || ttl < maxTTL-60 {
-		t.Fatalf("answer TTL = %d, want about %d (seconds until the window ends)", ttl, maxTTL)
 	}
 }

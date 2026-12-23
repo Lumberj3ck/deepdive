@@ -88,8 +88,13 @@ const (
 	maxReferralIterations = 64
 	maxResolveDepth       = 16
 	maxParallelQueries    = 4
-	blockedResponseTTL    = 60
 	maxAnswerCacheEntries = 10_000
+
+	// Clients keep an answer for its TTL and can't be told to drop it, so
+	// these TTLs, in seconds, bound how long a policy change takes to reach
+	// them. The server's own cache keeps the original TTLs.
+	blockedResponseTTL = 5
+	maxClientTTL       = 30
 )
 
 var dataTruncatedErr = errors.New("Udp datagram truncated, retry with tcp")
@@ -1001,20 +1006,7 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 		allowed, allowedUntil = r.checkDomain(q.Name, started)
 		if !allowed {
 			source = "policy"
-			msg.Rcode = dns.RcodeNameError
-			msg.Ns = append(msg.Ns, &dns.SOA{
-				Hdr:     dns.RR_Header{Name: q.Name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: blockedResponseTTL},
-				Ns:      "ns.deepdive.invalid.",
-				Mbox:    "hostmaster.deepdive.invalid.",
-				Serial:  1,
-				Refresh: 3600,
-				Retry:   600,
-				Expire:  86400,
-				Minttl:  blockedResponseTTL,
-			})
-			if r.Metrics != nil {
-				r.Metrics.policyBlockedQueries.WithLabelValues(network, metricQType(q.Qtype)).Inc()
-			}
+			r.setBlocked(msg, q, network)
 			r.recordRequest("client", w.RemoteAddr().Network(), w.RemoteAddr().String(), q, dns.RcodeToString[dns.RcodeNameError], time.Since(started))
 		} else if cachedAns, ok := r.Cache.GetAnswer(msg); ok {
 			source = "cache"
@@ -1033,8 +1025,15 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 				r.Metrics.answerCacheLookups.WithLabelValues("miss").Inc()
 			}
 			resp, err := r.resolveQ(q, 0)
+			// Recursion can take seconds, so the policy may have changed or a
+			// temporary allowance may have ended since the first check.
+			allowed, allowedUntil = r.checkDomain(q.Name, time.Now())
 			result := dns.RcodeToString[dns.RcodeServerFailure]
-			if err != nil {
+			if !allowed {
+				source = "policy"
+				r.setBlocked(msg, q, network)
+				result = dns.RcodeToString[dns.RcodeNameError]
+			} else if err != nil {
 				source = "error"
 				msg.Rcode = dns.RcodeServerFailure
 				slog.Error("Got err during resolve: ", "err", err)
@@ -1056,10 +1055,8 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 		}
 	}
 
-	// A domain that is only temporarily allowed must not outlive its
-	// allowance in client caches.
-	if allowed && !allowedUntil.IsZero() {
-		maxTTL := uint32(math.Ceil(allowedUntil.Sub(time.Now()).Seconds()))
+	if allowed {
+		maxTTL := clientTTL(allowedUntil, time.Now())
 		msg.Answer = capTTL(msg.Answer, maxTTL)
 		msg.Ns = capTTL(msg.Ns, maxTTL)
 		msg.Extra = capTTL(msg.Extra, maxTTL)
@@ -1080,6 +1077,36 @@ func (r *Resolver) handleAll(w dns.ResponseWriter, m *dns.Msg) {
 	if err := w.WriteMsg(msg); err != nil {
 		slog.Error("WriteMsg failed: ", "err: ", err)
 	}
+}
+
+// setBlocked turns msg into the NXDOMAIN reply for a domain the policy blocks.
+func (r *Resolver) setBlocked(msg *dns.Msg, q dns.Question, network string) {
+	msg.Rcode = dns.RcodeNameError
+	msg.Ns = append(msg.Ns, &dns.SOA{
+		Hdr:     dns.RR_Header{Name: q.Name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: blockedResponseTTL},
+		Ns:      "ns.deepdive.invalid.",
+		Mbox:    "hostmaster.deepdive.invalid.",
+		Serial:  1,
+		Refresh: 3600,
+		Retry:   600,
+		Expire:  86400,
+		Minttl:  blockedResponseTTL,
+	})
+	if r.Metrics != nil {
+		r.Metrics.policyBlockedQueries.WithLabelValues(network, metricQType(q.Qtype)).Inc()
+	}
+}
+
+// clientTTL returns the longest TTL an allowed answer may have at now. A
+// domain that is only allowed until some time must not outlive that in client
+// caches; until is zero when the domain isn't blocked at all.
+func clientTTL(until, now time.Time) uint32 {
+	if until.IsZero() {
+		return maxClientTTL
+	}
+	// Clamp before converting: a negative float would wrap to a huge TTL.
+	remaining := math.Ceil(until.Sub(now).Seconds())
+	return uint32(min(max(remaining, 0), maxClientTTL))
 }
 
 func (r *Resolver) checkDomain(domain string, now time.Time) (bool, time.Time) {

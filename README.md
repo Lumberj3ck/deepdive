@@ -171,7 +171,7 @@ DNS servers.
 
 - **No DNSSEC validation.** Queries from the server to authoritative servers are also unencrypted.
 - **Blocking can be bypassed.** VPNs and apps that use their own DNS avoid the server, and anyone with the policy token can skip the challenges by calling the API.
-- **Changes can take a moment.** Devices keep cached answers until they expire.
+- **Changes can take a moment.** Devices may keep an answer for up to 30 seconds after you block a domain, or 5 seconds after you unblock it. Browsers can cache longer, and connections that are already open keep working.
 - **Public Wi-Fi login pages may not load** while Android Private DNS is on. Turn it off to sign in, then back on.
 
 ## Background
